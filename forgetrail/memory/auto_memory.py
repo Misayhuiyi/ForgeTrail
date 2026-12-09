@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from forgetrail.conversation import ConversationManager, Message
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -229,9 +232,12 @@ def _build_entrypoint_section(scope_label: str, entrypoint_path: str) -> str:
     """读取一个 MEMORY.md 文件并格式化为系统提示段。"""
     header = f"## {scope_label} {ENTRYPOINT_NAME} (`{entrypoint_path}`)\n"
     try:
-        data = Path(entrypoint_path).read_text(encoding="utf-8")
+        data = Path(entrypoint_path).read_text(encoding="utf-8-sig")
         if data.strip():
             return header + "\n" + truncate_entrypoint_content(data)
+    except UnicodeDecodeError:
+        log.warning("Skipping memory index with invalid UTF-8: %s", entrypoint_path)
+        return header + f"\nThis {ENTRYPOINT_NAME} was skipped because it contains invalid UTF-8."
     except OSError:
         pass
     return header + f"\nThis {ENTRYPOINT_NAME} is currently empty. When you save new {scope_label.lower()}-level memories, add their pointers here."
@@ -240,7 +246,7 @@ def _build_entrypoint_section(scope_label: str, entrypoint_path: str) -> str:
 def _build_memory_lines(user_mem_dir: str, project_mem_dir: str) -> str:
     """构建类型化记忆的行为指令文本（不含 MEMORY.md 内容）。"""
     dir_exists_guidance = (
-        "This directory already exists — write to it directly with the Write tool "
+        "This directory already exists — write to it directly with WriteFile "
         "(do not run mkdir or check for its existence)."
     )
 
@@ -290,7 +296,9 @@ def _build_memory_lines(user_mem_dir: str, project_mem_dir: str) -> str:
         f"as the memory file. `{ENTRYPOINT_NAME}` is an index, not a memory — each entry should be one line, "
         "under ~150 characters: `- [Title](file.md) — one-line hook`. It has no frontmatter. "
         f"Never write memory content directly into `{ENTRYPOINT_NAME}`.\n\n"
-        f"- Both `{ENTRYPOINT_NAME}` files are always loaded into your conversation context"
+        "- Use WriteFile or EditFile to keep memory files and indexes in UTF-8. "
+        "When using PowerShell for text updates, specify UTF-8 for both reading and writing.\n"
+        f"- Readable `{ENTRYPOINT_NAME}` files are loaded into your conversation context"
         f" — lines after {MAX_ENTRYPOINT_LINES} each will be truncated, so keep each index concise\n"
         "- Keep the name, description, and type fields in memory files up-to-date with the content\n"
         "- Organize memory semantically by topic, not chronologically\n"
@@ -494,22 +502,26 @@ class MemoryManager:
                 continue
             ensure_memory_dir_exists(target_dir)
 
+            idx_path = Path(target_dir) / ENTRYPOINT_NAME
+            try:
+                existing = idx_path.read_text(encoding="utf-8-sig")
+            except FileNotFoundError:
+                existing = ""
+            except UnicodeDecodeError:
+                log.warning("Cannot update memory index with invalid UTF-8: %s", idx_path)
+                continue
+            except OSError:
+                existing = None
+
             content = f"---\nname: {name}\ndescription: {desc}\nmetadata:\n  type: {mtype}\n---\n\n{body}\n"
             file_path = Path(target_dir) / f"{name}.md"
             try:
                 file_path.write_text(content, encoding="utf-8")
-            except OSError:
-                continue
-
-            # 更新 MEMORY.md 索引
-            idx_path = Path(target_dir) / ENTRYPOINT_NAME
-            idx_line = f"- [{name}]({name}.md) — {desc}\n"
-            try:
-                existing = idx_path.read_text(encoding="utf-8") if idx_path.exists() else ""
-                if f"{name}.md" not in existing:
+                if existing is not None and f"{name}.md" not in existing:
+                    idx_line = f"- [{name}]({name}.md) — {desc}\n"
                     idx_path.write_text(existing + idx_line, encoding="utf-8")
             except OSError:
-                pass
+                continue
 
     def clear(self) -> None:
         """清除两个目录下所有 .md 文件。"""

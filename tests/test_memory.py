@@ -31,6 +31,7 @@ from forgetrail.memory.session import (
     parse_compact_boundary,
     records_to_messages,
 )
+from forgetrail.tools.base import TextDelta
 
 # =========================================================================
 # A. 指令文件（FORGETRAIL.md）
@@ -626,6 +627,76 @@ class TestMemoryManager:
         mgr = MemoryManager(str(tmp_path / "project"))
         result = mgr.load()
         assert "a test memory" in result
+
+    @pytest.mark.parametrize("damaged_scope", ["user", "project"])
+    def test_load_skips_invalid_utf8_index(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        damaged_scope: str,
+    ) -> None:
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        manager = MemoryManager(str(tmp_path / "project"))
+        indexes = {"user": manager.user_path, "project": manager.project_path}
+        damaged_index = indexes.pop(damaged_scope)
+        valid_index = next(iter(indexes.values()))
+        damaged_bytes = b"- [Broken](broken.md) \xe2\x80? example\n"
+        damaged_index.parent.mkdir(parents=True)
+        damaged_index.write_bytes(damaged_bytes)
+        valid_index.parent.mkdir(parents=True)
+        valid_index.write_text("- [Valid](valid.md) — 项目笔记\n", encoding="utf-8-sig")
+
+        prompt = manager.load()
+
+        assert "[Valid](valid.md) — 项目笔记" in prompt
+        assert "\ufeff" not in prompt
+        assert "[Broken](broken.md)" not in prompt
+        assert "invalid UTF-8" in caplog.text
+        assert str(damaged_index) in caplog.text
+        assert damaged_index.read_bytes() == damaged_bytes
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("invalid_utf8", [True, False], ids=["invalid-utf8", "unreadable-index"])
+    async def test_extract_handles_memory_index_read_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_utf8: bool
+    ) -> None:
+        class ExtractionClient:
+            async def stream(self, conversation, *, system):
+                yield TextDelta(
+                    "MEMORY_NAME: user-note\nMEMORY_TYPE: user\n"
+                    "MEMORY_DESC: A user note\nMEMORY_BODY: User content\n---\n"
+                    "MEMORY_NAME: project-note\nMEMORY_TYPE: project\n"
+                    "MEMORY_DESC: 项目笔记\nMEMORY_BODY: Project content"
+                )
+
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        manager = MemoryManager(str(tmp_path / "project"))
+        damaged_bytes = b"- [Broken](broken.md) \xe2\x80? example\n"
+        manager.user_path.parent.mkdir(parents=True)
+        if invalid_utf8:
+            manager.user_path.write_bytes(damaged_bytes)
+        else:
+            manager.user_path.mkdir()
+        manager.project_path.parent.mkdir(parents=True)
+        manager.project_path.write_text("- [Existing](existing.md) — 前缀\n", encoding="utf-8-sig")
+        conversation = ConversationManager()
+        conversation.add_user_message("Remember the notes.")
+
+        await manager.extract(ExtractionClient(), conversation, "openai-compat")
+
+        user_note = manager.user_path.parent / "user-note.md"
+        if invalid_utf8:
+            assert manager.user_path.read_bytes() == damaged_bytes
+            assert not user_note.exists()
+        else:
+            assert manager.user_path.is_dir()
+            assert user_note.is_file()
+        assert (manager.project_path.parent / "project-note.md").is_file()
+        assert manager.project_path.read_text(encoding="utf-8").splitlines() == [
+            "- [Existing](existing.md) — 前缀",
+            "- [project-note](project-note.md) — 项目笔记",
+        ]
 
     def test_load_all(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """load_all() 扫描两个目录的 .md 文件并解析 frontmatter。"""
